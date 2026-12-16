@@ -1,9 +1,8 @@
 <script lang="ts">
   import { browser } from '$app/environment'
   import { getStoredAdminKey } from '$lib/admin'
-  import { api } from '$lib/api'
   import { articleCache } from '$lib/stores/articleCache.svelte'
-  import { toast } from 'svelte-sonner'
+  import { digestJob } from '$lib/stores/digestJob.svelte'
   import { RefreshCw } from 'lucide-svelte'
   import CusButton from '$lib/components/ui/CusButton.svelte'
   import type { Digest } from '$lib/types'
@@ -21,7 +20,9 @@
   } = $props()
 
   let adminKey = $state('')
-  let regenerating = $state(false)
+  // Generation runs in the background on the server; the shared store follows it.
+  const targetDate = $derived(digest?.digest_date || articleCache.currentDate)
+  const regenerating = $derived(digestJob.isRunning(targetDate))
   let pollInterval: any = null
   let initialTimeout: any = null
   let pollCount = $state(0)
@@ -31,6 +32,13 @@
   $effect(() => {
     if (browser) {
       adminKey = getStoredAdminKey()
+    }
+  })
+
+  // After a reload, pick up a generation that is still running for this day.
+  $effect(() => {
+    if (browser && adminKey && targetDate) {
+      digestJob.resume(targetDate)
     }
   })
 
@@ -97,44 +105,8 @@
   }
 
   async function handleRegenerate() {
-    const date = digest?.digest_date || articleCache.currentDate
-    if (regenerating || !date) return
-    const key = getStoredAdminKey()
-    if (!key) {
-      toast.error('Admin key not found.')
-      return
-    }
-
-    // Invalidate local cache in background right away
-    // (so if they close the tab or switch page, next visit is guaranteed to fetch new data)
-    await articleCache.invalidateCache(date)
-
-    regenerating = true
-    try {
-      const response = await fetch(api('/api/digest/generate'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Admin-Key': key
-        },
-        body: JSON.stringify({ date })
-      })
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}))
-        throw new Error(errData.error || 'Request failed')
-      }
-
-      toast.success('Digest regenerated successfully!')
-      
-      // Force refresh the articles/digest cache to show the updated digest immediately
-      await articleCache.forceRefresh(date)
-    } catch (err: any) {
-      console.error(err)
-      toast.error(`Error: ${err.message || 'Failed to regenerate digest'}`)
-    } finally {
-      regenerating = false
-    }
+    if (regenerating || !targetDate) return
+    await digestJob.start(targetDate)
   }
 </script>
 

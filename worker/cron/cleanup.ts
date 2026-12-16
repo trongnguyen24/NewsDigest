@@ -1,5 +1,5 @@
 import { Env } from '../types';
-import { ArticleRepo, DigestRepo } from '../db';
+import { ArticleRepo, DigestRepo, DigestJobRepo } from '../db';
 import { SCRAPER_SETTINGS } from '../settings';
 
 export async function cleanOldContent(env: Env): Promise<void> {
@@ -20,5 +20,12 @@ export async function cleanOldContent(env: Env): Promise<void> {
     );
   } catch (error: any) {
     console.error(`❌ Cleanup failed:`, error.message);
+  }
+
+  try {
+    const deletedJobs = await DigestJobRepo.deleteOlderThanDate(env.DB, oldDigestCutoffDate);
+    if (deletedJobs) console.log(`🧹 Deleted ${deletedJobs} digest job records older than ${oldDigestCutoffDate}.`);
+  } catch (error: any) {
+    console.error(`❌ Digest job cleanup failed:`, error.message);
   }
 }

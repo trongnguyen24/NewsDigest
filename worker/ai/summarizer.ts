@@ -28,11 +28,31 @@ export interface DigestResult {
 // ── Article model pool + digest model ─────────────────────────────────────
 // Hai model Gemma 4 cùng rate limit (RPM=15, TPM=Unlimited, RPD=1500).
 // Article summaries random model and switch on 429; digest uses Gemini Flash-Lite.
+// Digest: newest Flash-Lite first; when it is out of capacity — overloaded (503,
+// common on the free tier) or rate limited (429) — the rest of that run moves
+// to the older 3.1 Flash-Lite, which has its own quota.
+// Model codes: https://ai.google.dev/gemini-api/docs/models
 const MODELS = ['gemma-4-31b-it', 'gemma-4-26b-a4b-it'] as const;
-const DIGEST_MODEL = 'gemini-3.1-flash-lite';
+const DIGEST_MODEL = 'gemini-3.5-flash-lite';
+const DIGEST_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MAX_RETRIES = 3;
 
 type ModelFallback = (current: string) => string;
+
+/** Model in use for one digest run; switches to the fallback when out of capacity. */
+interface DigestModelState {
+  current: string;
+  readonly fallback: string;
+}
+
+function digestCapacityFallback(state: DigestModelState) {
+  return {
+    model: state.fallback,
+    onSwitch: (_from: string, to: string) => {
+      state.current = to;
+    },
+  };
+}
 
 function pickModel(): string {
   return MODELS[Math.floor(Math.random() * MODELS.length)];
@@ -52,6 +72,7 @@ async function callGemini(
   timeoutMs?: number,
   maxTokens = 2048,
   getFallbackModel: ModelFallback = getOtherModel,
+  digestModels?: DigestModelState,
 ): Promise<string> {
   return callGeminiApi({
     systemPrompt,
@@ -59,7 +80,9 @@ async function callGemini(
     model,
     getOtherModel: getFallbackModel,
     generationConfig: {
-      temperature: 0.3,
+      // Digest runs on Gemini 3.x Flash-Lite, where Google deprecated temperature
+      // (ignored now, rejected in later generations). Gemma keeps 0.3.
+      ...(digestModels ? {} : { temperature: 0.3 }),
       maxOutputTokens: maxTokens,
       responseMimeType: 'application/json',
     },
@@ -68,6 +91,7 @@ async function callGemini(
     maxRetries: MAX_RETRIES,
     retryOnStatuses: [429],
     retryBackoffMsBase: 2000,
+    capacityFallback: digestModels ? digestCapacityFallback(digestModels) : undefined,
   }, env);
 }
 
@@ -82,6 +106,7 @@ async function callGeminiPlainText(
   attempt = 1,
   maxTokens = 2048,
   getFallbackModel: ModelFallback = getOtherModel,
+  digestModels?: DigestModelState,
 ): Promise<string> {
   const text = await callGeminiApi({
     systemPrompt,
@@ -89,7 +114,8 @@ async function callGeminiPlainText(
     model,
     getOtherModel: getFallbackModel,
     generationConfig: {
-      temperature: 0.3,
+      // See callGemini: no temperature for the Gemini 3.x digest models.
+      ...(digestModels ? {} : { temperature: 0.3 }),
       maxOutputTokens: maxTokens,
     },
     timeoutMs,
@@ -97,6 +123,7 @@ async function callGeminiPlainText(
     maxRetries: MAX_RETRIES,
     retryOnStatuses: [429],
     retryBackoffMsBase: 2000,
+    capacityFallback: digestModels ? digestCapacityFallback(digestModels) : undefined,
   }, env);
   return text.trim();
 }
@@ -197,17 +224,22 @@ async function callGeminiWithJsonRetry<T>(
   userPrompt: string,
   timeoutMs?: number,
   maxTokens = 2048,
-  fixedModel?: string,
+  digestModels?: DigestModelState,
 ): Promise<T> {
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-    // Article summaries alternate Gemma models; digest retries its fixed model.
-    const model = fixedModel ?? (attempt === 1 ? pickModel() : getOtherModel(MODELS[attempt % 2]));
-    const getFallbackModel = fixedModel ? () => fixedModel : getOtherModel;
+    // Article summaries alternate Gemma models; digest retries its current model
+    // (which becomes the older Flash-Lite once the newest one was overloaded).
+    const model = digestModels
+      ? digestModels.current
+      : (attempt === 1 ? pickModel() : getOtherModel(MODELS[attempt % 2]));
+    const getFallbackModel: ModelFallback = digestModels ? () => digestModels.current : getOtherModel;
     try {
       console.log(`🤖 Attempt ${attempt}/${MAX_RETRIES} using ${model}`);
-      const raw = await callGemini(env, systemPrompt, userPrompt, model, 1, timeoutMs, maxTokens, getFallbackModel);
+      const raw = await callGemini(
+        env, systemPrompt, userPrompt, model, 1, timeoutMs, maxTokens, getFallbackModel, digestModels,
+      );
       const result = extractJson<T>(raw, { repair: true });
       if (attempt > 1) console.log(`✅ JSON valid on attempt ${attempt}`);
       return result;
@@ -454,6 +486,11 @@ export async function generateDigest(
     return text.trim();
   }
 
+  const digestModels: DigestModelState = {
+    current: DIGEST_MODEL,
+    fallback: DIGEST_FALLBACK_MODEL,
+  };
+
   // ── Try JSON mode (with retry) ──
   try {
     const result = await callGeminiWithJsonRetry<DigestResult>(
@@ -462,7 +499,7 @@ export async function generateDigest(
       userPrompt,
       DIGEST_TIMEOUT,
       DIGEST_MAX_TOKENS,
-      DIGEST_MODEL,
+      digestModels,
     );
     if (result.digest_text && isValidDigestText(result.digest_text)) {
       result.digest_text = expandIds(result.digest_text);
@@ -480,11 +517,12 @@ export async function generateDigest(
       env,
       digestPrompt,
       userPrompt,
-      DIGEST_MODEL,
+      digestModels.current,
       DIGEST_TIMEOUT,
       1,
       DIGEST_MAX_TOKENS,
-      () => DIGEST_MODEL,
+      () => digestModels.current,
+      digestModels,
     );
 
     // Model may return JSON even in plain text mode → try to extract digest_text

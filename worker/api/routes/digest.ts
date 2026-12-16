@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { Env } from '../../types';
-import { DigestRepo } from '../../db';
+import { DigestRepo, DigestJobRepo } from '../../db';
+import type { DigestJobMessage } from '../../types';
 import { requireAdmin } from '../utils';
 import { getVnDateString } from '../../utils/date';
 
@@ -17,6 +18,17 @@ digest.get('/', async (c) => {
     const dateStr = dateParam || getVnDateString();
 
     const result = await DigestRepo.findByDate(c.env.DB, dateStr);
+
+    // A 'GENERATING' placeholder whose run died (crash, CPU limit) would show a
+    // spinner forever: drop it once it is older than any live run can be.
+    if (result?.summary_text === DigestRepo.GENERATING_PLACEHOLDER) {
+        const staleBefore = new Date(Date.now() - DigestJobRepo.DIGEST_JOB_STALE_MS).toISOString();
+        if (String(result.updated_at ?? '') < staleBefore) {
+            await DigestRepo.deleteStalePlaceholder(c.env.DB, dateStr, staleBefore);
+            return c.json({ digest: null });
+        }
+    }
+
     return c.json({ digest: result ?? null });
 });
 
@@ -46,8 +58,13 @@ digest.post('/', async (c) => {
 
 // ── POST /api/digest/generate ─────────────────────────────
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
- * Manual trigger digest generation.
+ * Queue a digest generation for a date (default: today VN) and return at once.
+ * The queue consumer generates it; the old digest stays until the new one is
+ * saved. Poll GET /api/digest/generate/status for the outcome.
+ * If a job for that date is already queued/running, that job is returned.
  */
 digest.post('/generate', async (c) => {
     const authErr = requireAdmin(c);
@@ -60,10 +77,40 @@ digest.post('/generate', async (c) => {
             date = body.date;
         } catch {}
     }
+    const dateStr = date || getVnDateString();
+    if (!DATE_RE.test(dateStr)) return c.json({ error: 'date must be YYYY-MM-DD' }, 400);
 
-    const { scheduledDigest } = await import('../../cron/digest');
-    await scheduledDigest(c.env, date);
-    return c.json({ ok: true, message: `Digest generation triggered for ${date || 'today'}` });
+    const { job, created } = await DigestJobRepo.start(c.env.DB, dateStr);
+
+    if (created) {
+        const message: DigestJobMessage = { type: 'digest', date: dateStr, jobId: job.job_id };
+        try {
+            await c.env.CONTENT_QUEUE.send(message);
+        } catch (err: any) {
+            const error = `Could not queue digest generation: ${err?.message || err}`;
+            await DigestJobRepo.finish(c.env.DB, dateStr, job.job_id, 'failed', error);
+            return c.json({ ok: false, error, job: { ...job, status: 'failed', error } }, 500);
+        }
+    }
+
+    return c.json({ ok: true, job: DigestJobRepo.toView(job) }, 202);
+});
+
+// ── GET /api/digest/generate/status ───────────────────────
+
+/**
+ * Outcome of the latest manual generation for a date.
+ * job.status: queued | running | saved | no_articles | failed (error set).
+ */
+digest.get('/generate/status', async (c) => {
+    const authErr = requireAdmin(c);
+    if (authErr) return authErr;
+
+    const dateStr = c.req.query('date') || getVnDateString();
+    if (!DATE_RE.test(dateStr)) return c.json({ error: 'date must be YYYY-MM-DD' }, 400);
+
+    const job = await DigestJobRepo.find(c.env.DB, dateStr);
+    return c.json({ job: DigestJobRepo.toView(job) });
 });
 
 export default digest;

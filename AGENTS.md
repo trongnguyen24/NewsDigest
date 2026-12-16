@@ -32,6 +32,8 @@
   - `*/30 * * * *`: retry failed articles only.
   - `30 23 * * *`: retention cleanup only.
 - `github-trending` is summarized inline during cron (not via queue) to avoid queue-consumer CPU limits.
+- Manual digest (`POST /api/digest/generate`) is queued as a `{ type: 'digest' }` message on `CONTENT_QUEUE` and returns 202; the FE polls `GET /api/digest/generate/status`. Job state lives in D1 `digest_jobs` (created on first use). The old digest stays until the new one is saved; queued/running jobs and `GENERATING` placeholders older than 15 min count as dead.
+- Digest model: `gemini-3.5-flash-lite`; on 429 or 503 overloaded the run switches to `gemini-3.1-flash-lite`. No `temperature` is sent for these models.
 - Reddit handling is intentionally throttled: sequential source fetch with 15s stagger; queue messages also delayed per item.
 - For RSS items with `content:encoded`, HTML is stripped and saved before enqueue; queue worker then reuses saved content and skips scraping.
 

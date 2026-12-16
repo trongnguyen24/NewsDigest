@@ -50,6 +50,19 @@ export interface ContentScrapeMessage {
   title: string;
 }
 
+/** Queue message for a manual "generate digest" request (shares CONTENT_QUEUE). */
+export interface DigestJobMessage {
+  type: 'digest';
+  date: string;
+  jobId: string;
+}
+
+export type QueueMessage = ContentScrapeMessage | DigestJobMessage;
+
+export function isDigestJobMessage(body: unknown): body is DigestJobMessage {
+  return typeof body === 'object' && body !== null && (body as { type?: unknown }).type === 'digest';
+}
+
 export interface Article {
   id: string;
   source_id: string;

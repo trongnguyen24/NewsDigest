@@ -22,7 +22,8 @@ interface GeminiCallOptions {
   model: string;
   getOtherModel: (current: string) => string;
   generationConfig: {
-    temperature: number;
+    /** Omit for Gemini 3.x models: Google deprecated sampling params there. */
+    temperature?: number;
     maxOutputTokens: number;
     responseMimeType?: 'application/json';
   };
@@ -33,6 +34,28 @@ interface GeminiCallOptions {
   retryOnTimeout?: boolean;
   retryBackoffMsBase?: number;
   logPrefix?: string;
+  /**
+   * When the model is out of capacity — overloaded (503 UNAVAILABLE) or rate
+   * limited (429) — move to this model instead. Used by digest generation
+   * (newest Flash-Lite → older Flash-Lite, which has its own quota).
+   * onSwitch fires even when no retry is left here, so the caller's next
+   * attempt can start on the fallback model.
+   */
+  capacityFallback?: {
+    model: string;
+    onSwitch?: (from: string, to: string) => void;
+  };
+}
+
+/**
+ * Gemini signals a busy model with HTTP 503 and status "UNAVAILABLE"
+ * ("The model is overloaded. Please try again later."). AI Gateway's
+ * provider endpoint passes the upstream status and body through, so the same
+ * check works in both modes. The body check covers a proxy that rewrites the status.
+ */
+export function isOverloadedResponse(status: number, bodyText: string): boolean {
+  if (status === 503) return true;
+  return /overloaded|"status"\s*:\s*"UNAVAILABLE"/i.test(bodyText);
 }
 
 function isRetryableFetchError(err: unknown): boolean {
@@ -113,6 +136,7 @@ export async function callGemini(options: GeminiCallOptions, env: Env): Promise<
     retryOnTimeout = false,
     retryBackoffMsBase = 1000,
     logPrefix = '',
+    capacityFallback,
   } = options;
 
   const { url, headers } = buildGeminiRequest(env, model);
@@ -144,25 +168,43 @@ export async function callGemini(options: GeminiCallOptions, env: Env): Promise<
     throw err;
   }
 
-  if (retryOnStatuses.includes(res.status) && attempt < maxRetries) {
-    const nextModel = getOtherModel(model);
-    const waitMs = retryBackoffMsBase * attempt;
-    if (logPrefix) {
-      console.log(`⏳ ${logPrefix}${model} ${res.status} — switching to ${nextModel}, waiting ${waitMs / 1000}s`);
-    }
-    await new Promise((r) => setTimeout(r, waitMs));
-    return callGemini(
-      {
-        ...options,
-        model: nextModel,
-        attempt: attempt + 1,
-      },
-      env,
-    );
-  }
-
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    const outOfCapacity = res.status === 429 || isOverloadedResponse(res.status, errText);
+
+    if (capacityFallback && capacityFallback.model !== model && outOfCapacity) {
+      const nextModel = capacityFallback.model;
+      capacityFallback.onSwitch?.(model, nextModel);
+      if (attempt < maxRetries) {
+        const waitMs = retryBackoffMsBase * attempt;
+        console.log(`⏳ ${logPrefix}${model} out of capacity (${res.status}) — switching to ${nextModel}, waiting ${waitMs / 1000}s`);
+        await new Promise((r) => setTimeout(r, waitMs));
+        return callGemini(
+          {
+            ...options,
+            model: nextModel,
+            attempt: attempt + 1,
+          },
+          env,
+        );
+      }
+    } else if (retryOnStatuses.includes(res.status) && attempt < maxRetries) {
+      const nextModel = getOtherModel(model);
+      const waitMs = retryBackoffMsBase * attempt;
+      if (logPrefix) {
+        console.log(`⏳ ${logPrefix}${model} ${res.status} — switching to ${nextModel}, waiting ${waitMs / 1000}s`);
+      }
+      await new Promise((r) => setTimeout(r, waitMs));
+      return callGemini(
+        {
+          ...options,
+          model: nextModel,
+          attempt: attempt + 1,
+        },
+        env,
+      );
+    }
+
     throw new Error(`AI API error [${model}] ${res.status}: ${errText.slice(0, 200)}`);
   }
 

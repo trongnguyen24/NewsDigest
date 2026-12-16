@@ -1,6 +1,6 @@
-import { Env, ContentScrapeMessage } from './types';
+import { Env, ContentScrapeMessage, QueueMessage, isDigestJobMessage } from './types';
 import { scheduled } from './cron/index';
-import { scheduledDigest } from './cron/digest';
+import { scheduledDigest, runDigestJob } from './cron/digest';
 import { retryFailedArticles } from './cron/retry-failed';
 import { cleanOldContent } from './cron/cleanup';
 import { handleContentQueue } from './queue/content-scraper';
@@ -38,7 +38,20 @@ export default {
       // Cron daily (github-trending) chạy 1 lần lúc 01:00 UTC
     }
   },
-  async queue(batch: MessageBatch<ContentScrapeMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
-    await handleContentQueue(batch, env);
+  async queue(batch: MessageBatch<QueueMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
+    // Manual digest requests share this queue so they can run longer than an HTTP request.
+    const contentMessages: Message<ContentScrapeMessage>[] = [];
+    for (const message of batch.messages) {
+      if (isDigestJobMessage(message.body)) {
+        await runDigestJob(env, message.body);
+        message.ack();
+      } else {
+        contentMessages.push(message as Message<ContentScrapeMessage>);
+      }
+    }
+
+    if (contentMessages.length > 0) {
+      await handleContentQueue({ messages: contentMessages }, env);
+    }
   }
 }

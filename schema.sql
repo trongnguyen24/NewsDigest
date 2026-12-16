@@ -54,3 +54,14 @@ CREATE INDEX IF NOT EXISTS idx_articles_source    ON articles(source_id);
 CREATE INDEX IF NOT EXISTS idx_articles_hot       ON articles(hot_score DESC);
 CREATE INDEX IF NOT EXISTS idx_articles_fetched   ON articles(fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_articles_published ON articles(published_at DESC);
+
+-- Bảng digest_jobs: yêu cầu tạo digest thủ công gần nhất cho mỗi ngày (chạy qua queue)
+-- (worker cũng tự tạo bảng này khi dùng lần đầu)
+CREATE TABLE IF NOT EXISTS digest_jobs (
+  digest_date  TEXT PRIMARY KEY,
+  job_id       TEXT NOT NULL,
+  status       TEXT NOT NULL,           -- queued | running | saved | no_articles | failed
+  error        TEXT,
+  requested_at TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
