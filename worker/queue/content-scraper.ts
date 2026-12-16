@@ -15,7 +15,7 @@ import { SCRAPER_SETTINGS } from '../settings';
  * no changes needed here.
  */
 export async function handleContentQueue(
-  batch: MessageBatch<ContentScrapeMessage>,
+  batch: { readonly messages: readonly Message<ContentScrapeMessage>[] },
   env: Env
 ): Promise<void> {
   console.log(`📥 Processing ${batch.messages.length} articles for content scraping...`);

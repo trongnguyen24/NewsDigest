@@ -1,9 +1,9 @@
-import { Env } from '../types';
-import { ArticleRepo, DigestRepo } from '../db';
+import { Env, DigestJobMessage } from '../types';
+import { ArticleRepo, DigestRepo, DigestJobRepo } from '../db';
 import { generateDigest } from '../ai/summarizer';
 import { getVnDateString } from '../utils/date';
 
-const GENERATING_PLACEHOLDER = 'GENERATING';
+const { GENERATING_PLACEHOLDER } = DigestRepo;
 
 export type DigestRunResult =
   | { status: 'saved'; date: string; articles: number }
@@ -65,5 +65,47 @@ export async function scheduledDigest(env: Env, date?: string): Promise<DigestRu
     console.error('❌ Digest generation failed; keeping the previous digest if any:', err.message);
     await DigestRepo.deletePlaceholder(env.DB, digestDate, GENERATING_PLACEHOLDER);
     return { status: 'failed', date: digestDate, error: err?.message || 'Digest generation failed' };
+  }
+}
+
+/**
+ * Queue consumer side of a manual "generate digest" request.
+ * Runs the same flow as the cron and records the outcome on the job row,
+ * which the frontend polls. Never throws, so the message is not retried
+ * into a second generation.
+ */
+export async function runDigestJob(env: Env, msg: DigestJobMessage): Promise<void> {
+  const { date, jobId } = msg;
+
+  let claimed = false;
+  try {
+    claimed = await DigestJobRepo.markRunning(env.DB, date, jobId);
+  } catch (err: any) {
+    console.error(`❌ Could not claim digest job ${jobId} for ${date}:`, err?.message);
+    return;
+  }
+  if (!claimed) {
+    console.log(`⏭️ Digest job ${jobId} for ${date} was replaced or already started; skipping.`);
+    return;
+  }
+
+  let result: DigestRunResult;
+  try {
+    result = await scheduledDigest(env, date);
+  } catch (err: any) {
+    result = { status: 'failed', date, error: err?.message || 'Digest generation failed' };
+  }
+
+  try {
+    await DigestJobRepo.finish(
+      env.DB,
+      date,
+      jobId,
+      result.status,
+      result.status === 'failed' ? result.error : null,
+    );
+  } catch (err: any) {
+    // The job then shows as timed out after DIGEST_JOB_STALE_MS instead of hanging.
+    console.error(`❌ Could not record digest job ${jobId} result:`, err?.message);
   }
 }

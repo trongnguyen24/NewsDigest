@@ -28,25 +28,26 @@ export interface DigestResult {
 // ── Article model pool + digest model ─────────────────────────────────────
 // Hai model Gemma 4 cùng rate limit (RPM=15, TPM=Unlimited, RPD=1500).
 // Article summaries random model and switch on 429; digest uses Gemini Flash-Lite.
-// Digest: newest Flash-Lite first; when Google says it is overloaded (503,
-// common on the free tier) the rest of that run moves to the older 3.1 Flash-Lite.
+// Digest: newest Flash-Lite first; when it is out of capacity — overloaded (503,
+// common on the free tier) or rate limited (429) — the rest of that run moves
+// to the older 3.1 Flash-Lite, which has its own quota.
 // Model codes: https://ai.google.dev/gemini-api/docs/models
 const MODELS = ['gemma-4-31b-it', 'gemma-4-26b-a4b-it'] as const;
 const DIGEST_MODEL = 'gemini-3.5-flash-lite';
-const DIGEST_OVERLOAD_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const DIGEST_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MAX_RETRIES = 3;
 
 type ModelFallback = (current: string) => string;
 
-/** Model in use for one digest run; switches to the fallback after an overload. */
+/** Model in use for one digest run; switches to the fallback when out of capacity. */
 interface DigestModelState {
   current: string;
-  readonly overloadFallback: string;
+  readonly fallback: string;
 }
 
-function digestOverloadFallback(state: DigestModelState) {
+function digestCapacityFallback(state: DigestModelState) {
   return {
-    model: state.overloadFallback,
+    model: state.fallback,
     onSwitch: (_from: string, to: string) => {
       state.current = to;
     },
@@ -79,7 +80,9 @@ async function callGemini(
     model,
     getOtherModel: getFallbackModel,
     generationConfig: {
-      temperature: 0.3,
+      // Digest runs on Gemini 3.x Flash-Lite, where Google deprecated temperature
+      // (ignored now, rejected in later generations). Gemma keeps 0.3.
+      ...(digestModels ? {} : { temperature: 0.3 }),
       maxOutputTokens: maxTokens,
       responseMimeType: 'application/json',
     },
@@ -88,7 +91,7 @@ async function callGemini(
     maxRetries: MAX_RETRIES,
     retryOnStatuses: [429],
     retryBackoffMsBase: 2000,
-    overloadFallback: digestModels ? digestOverloadFallback(digestModels) : undefined,
+    capacityFallback: digestModels ? digestCapacityFallback(digestModels) : undefined,
   }, env);
 }
 
@@ -111,7 +114,8 @@ async function callGeminiPlainText(
     model,
     getOtherModel: getFallbackModel,
     generationConfig: {
-      temperature: 0.3,
+      // See callGemini: no temperature for the Gemini 3.x digest models.
+      ...(digestModels ? {} : { temperature: 0.3 }),
       maxOutputTokens: maxTokens,
     },
     timeoutMs,
@@ -119,7 +123,7 @@ async function callGeminiPlainText(
     maxRetries: MAX_RETRIES,
     retryOnStatuses: [429],
     retryBackoffMsBase: 2000,
-    overloadFallback: digestModels ? digestOverloadFallback(digestModels) : undefined,
+    capacityFallback: digestModels ? digestCapacityFallback(digestModels) : undefined,
   }, env);
   return text.trim();
 }
@@ -484,7 +488,7 @@ export async function generateDigest(
 
   const digestModels: DigestModelState = {
     current: DIGEST_MODEL,
-    overloadFallback: DIGEST_OVERLOAD_FALLBACK_MODEL,
+    fallback: DIGEST_FALLBACK_MODEL,
   };
 
   // ── Try JSON mode (with retry) ──
