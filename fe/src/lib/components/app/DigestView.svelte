@@ -191,8 +191,20 @@
   {/if}
 {:else}
   <div
-    class="text-sm text-zinc-500 py-10 text-center border border-dashed border-zinc-200 dark:border-zinc-800 rounded-xl"
+    class="text-sm text-zinc-500 py-10 text-center border border-dashed border-zinc-200 dark:border-zinc-800 rounded-xl flex flex-col items-center justify-center gap-4"
   >
-    Chưa có bản tin tổng hợp cho ngày này.
+    <span>Chưa có bản tin tổng hợp cho ngày này.</span>
+    {#if adminKey}
+      <CusButton
+        class="h-10 px-6 text-sm font-semibold text-text-main"
+        onclick={handleRegenerate}
+        disabled={regenerating}
+      >
+        <span class="flex items-center gap-2">
+          <RefreshCw size={15} class={regenerating ? 'animate-spin' : ''} />
+          <span>{regenerating ? 'Regenerating...' : 'Generate Digest'}</span>
+        </span>
+      </CusButton>
+    {/if}
   </div>
 {/if}
