@@ -62,8 +62,16 @@ digest.post('/generate', async (c) => {
     }
 
     const { scheduledDigest } = await import('../../cron/digest');
-    await scheduledDigest(c.env, date);
-    return c.json({ ok: true, message: `Digest generation triggered for ${date || 'today'}` });
+    const result = await scheduledDigest(c.env, date);
+
+    if (result.status === 'failed') {
+        // The previous digest (if any) is kept untouched.
+        return c.json({ ok: false, error: `Digest generation failed: ${result.error}`, digest_date: result.date }, 502);
+    }
+    if (result.status === 'no_articles') {
+        return c.json({ ok: false, error: `No summarized articles for ${result.date}`, digest_date: result.date }, 404);
+    }
+    return c.json({ ok: true, message: `Digest generated for ${result.date}`, digest_date: result.date });
 });
 
 export default digest;

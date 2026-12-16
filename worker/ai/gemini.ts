@@ -33,6 +33,25 @@ interface GeminiCallOptions {
   retryOnTimeout?: boolean;
   retryBackoffMsBase?: number;
   logPrefix?: string;
+  /**
+   * When the model answers "overloaded" (503 UNAVAILABLE), retry once on this
+   * model instead. Used by digest generation (newest Flash-Lite → older Flash-Lite).
+   */
+  overloadFallback?: {
+    model: string;
+    onSwitch?: (from: string, to: string) => void;
+  };
+}
+
+/**
+ * Gemini signals a busy model with HTTP 503 and status "UNAVAILABLE"
+ * ("The model is overloaded. Please try again later."). AI Gateway's
+ * provider endpoint passes the upstream status and body through, so the same
+ * check works in both modes. The body check covers a proxy that rewrites the status.
+ */
+export function isOverloadedResponse(status: number, bodyText: string): boolean {
+  if (status === 503) return true;
+  return /overloaded|"status"\s*:\s*"UNAVAILABLE"/i.test(bodyText);
 }
 
 function isRetryableFetchError(err: unknown): boolean {
@@ -113,6 +132,7 @@ export async function callGemini(options: GeminiCallOptions, env: Env): Promise<
     retryOnTimeout = false,
     retryBackoffMsBase = 1000,
     logPrefix = '',
+    overloadFallback,
   } = options;
 
   const { url, headers } = buildGeminiRequest(env, model);
@@ -163,6 +183,28 @@ export async function callGemini(options: GeminiCallOptions, env: Env): Promise<
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+
+    if (
+      overloadFallback &&
+      overloadFallback.model !== model &&
+      attempt < maxRetries &&
+      isOverloadedResponse(res.status, errText)
+    ) {
+      const nextModel = overloadFallback.model;
+      const waitMs = retryBackoffMsBase * attempt;
+      console.log(`⏳ ${logPrefix}${model} overloaded (${res.status}) — switching to ${nextModel}, waiting ${waitMs / 1000}s`);
+      overloadFallback.onSwitch?.(model, nextModel);
+      await new Promise((r) => setTimeout(r, waitMs));
+      return callGemini(
+        {
+          ...options,
+          model: nextModel,
+          attempt: attempt + 1,
+        },
+        env,
+      );
+    }
+
     throw new Error(`AI API error [${model}] ${res.status}: ${errText.slice(0, 200)}`);
   }
 

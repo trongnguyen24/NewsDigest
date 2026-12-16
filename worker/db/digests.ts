@@ -34,6 +34,36 @@ export async function upsert(
   ).run();
 }
 
+/**
+ * Insert a 'GENERATING' placeholder only when the date has no digest yet.
+ * An existing digest is left untouched so readers keep seeing it while a new
+ * one is generated. Returns true when a placeholder row was created.
+ */
+export async function insertPlaceholderIfAbsent(
+  db: D1Database,
+  date: string,
+  placeholder: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const result = await db.prepare(
+    `INSERT INTO digests (id, digest_date, created_at, updated_at, summary_text, total_fetched)
+     VALUES (?, ?, ?, ?, ?, 0)
+     ON CONFLICT(digest_date) DO NOTHING`
+  ).bind(crypto.randomUUID(), date, now, now, placeholder).run();
+  return (result.meta?.changes ?? 0) > 0;
+}
+
+/** Remove the row for a date only if it is still the given placeholder. */
+export async function deletePlaceholder(
+  db: D1Database,
+  date: string,
+  placeholder: string,
+): Promise<void> {
+  await db.prepare(
+    'DELETE FROM digests WHERE digest_date = ? AND summary_text = ?'
+  ).bind(date, placeholder).run();
+}
+
 export async function deleteOlderThanDate(db: D1Database, cutoffDate: string): Promise<number> {
   const result = await db.prepare(
     'DELETE FROM digests WHERE digest_date < ?'
